@@ -1,17 +1,22 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"encoding/xml"
 	"fmt"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/gorilla/mux"
 	"github.com/joho/godotenv"
 	_ "github.com/mariannefeng/piratereads/backend/docs"
@@ -19,28 +24,30 @@ import (
 	httpSwagger "github.com/swaggo/http-swagger"
 )
 
-type goodreadsRSS struct {
-	Channel goodreadsChannel `xml:"channel"`
+const (
+	goodreadsBaseURL   = "https://www.goodreads.com"
+	maxPerPage         = 30
+	defaultMaxPerPage  = 10
+	reviewFetchTimeout = 10 * time.Second
+)
+
+var goodreadsCookie string
+
+var goodreadsClient = &http.Client{
+	Timeout: 15 * time.Second,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
 }
 
-type goodreadsChannel struct {
-	Items []goodreadsItem `xml:"item"`
-}
+var coverSizeRe = regexp.MustCompile(`\._S[XY]\d+_\.`)
 
-type goodreadsItem struct {
-	Title              string  `xml:"title"`
-	Link               string  `xml:"link"`
-	AuthorName         string  `xml:"author_name"`
-	BookSmallImageURL  string  `xml:"book_small_image_url"`
-	BookMediumImageURL string  `xml:"book_medium_image_url"`
-	BookLargeImageURL  string  `xml:"book_large_image_url"`
-	UserRating         int     `xml:"user_rating"`
-	AverageRating      float64 `xml:"average_rating"`
-	Isbn               string  `xml:"isbn"`
-	UserReview         string  `xml:"user_review"`
-	Description        string  `xml:"description"`
-	PubDate            string  `xml:"pubDate"`
-}
+var reviewFetches = make(chan struct{}, 4)
+
+var reviewDateCache = struct {
+	sync.RWMutex
+	dates map[string]string
+}{dates: map[string]string{}}
 
 type book struct {
 	BookTitle       string  `json:"book_title"`
@@ -137,18 +144,147 @@ func corsMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func extractBookURL(description string) string {
-	const hrefPrefix = `href="`
-	start := strings.Index(description, hrefPrefix)
-	if start == -1 {
-		return ""
+func cleanText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func fieldValue(row *goquery.Selection, field string) *goquery.Selection {
+	return row.Find("td.field." + field + " .value")
+}
+
+func coverURLs(src string) (small, medium, large string) {
+	return coverSizeRe.ReplaceAllString(src, "._SY75_."),
+		coverSizeRe.ReplaceAllString(src, "._SX98_."),
+		coverSizeRe.ReplaceAllString(src, "._SX318_.")
+}
+
+func authorName(s string) string {
+	s = cleanText(s)
+	if last, first, ok := strings.Cut(s, ", "); ok {
+		return first + " " + last
 	}
-	start += len(hrefPrefix)
-	end := strings.Index(description[start:], `"`)
-	if end == -1 {
-		return ""
+	return s
+}
+
+func reviewText(row *goquery.Selection) string {
+	cell := fieldValue(row, "review")
+	text := cell.Find(`span[id^="freeTextreview"]`).First()
+	if text.Length() == 0 {
+		text = cell.Find(`span[id^="freeTextContainerreview"]`).First()
 	}
-	return description[start : start+end]
+	text.Find("br").ReplaceWithHtml("\n")
+	return strings.TrimSpace(text.Text())
+}
+
+func parseBook(row *goquery.Selection, shelf string) *book {
+	titleLink := row.Find("td.field.title a").First()
+	title, ok := titleLink.Attr("title")
+	if !ok {
+		title = titleLink.Text()
+	}
+	href, _ := titleLink.Attr("href")
+	coverSrc, _ := row.Find("td.field.cover img").First().Attr("src")
+	small, medium, large := coverURLs(coverSrc)
+	avgRating, _ := strconv.ParseFloat(strings.TrimSpace(fieldValue(row, "avg_rating").Text()), 64)
+
+	b := &book{
+		BookTitle:       cleanText(title),
+		BookAuthor:      authorName(row.Find("td.field.author a").First().Text()),
+		BookCoverSmall:  small,
+		BookCoverMedium: medium,
+		BookCoverLarge:  large,
+		BookLink:        goodreadsBaseURL + href,
+		Isbn:            strings.TrimSpace(fieldValue(row, "isbn").Text()),
+		AverageRating:   avgRating,
+	}
+
+	if shelf == "read" {
+		rating := row.Find("td.field.rating .readOnlyStar.full").Length()
+		b.Rating = &rating
+	}
+
+	if shelf == "did-not-finish" || shelf == "read" {
+		text := reviewText(row)
+		b.ReviewText = &text
+	}
+
+	return b
+}
+
+func fetchReviewDate(ctx context.Context, reviewID string) (string, error) {
+	select {
+	case reviewFetches <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	defer func() { <-reviewFetches }()
+
+	ctx, cancel := context.WithTimeout(ctx, reviewFetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, goodreadsBaseURL+"/review/show/"+url.PathEscape(reviewID), nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Cookie", goodreadsCookie)
+
+	resp, err := goodreadsClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("status %d (location %q)", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	if err != nil {
+		return "", err
+	}
+
+	if v, ok := doc.Find(".dtreviewed .value-title").First().Attr("title"); ok {
+		if t, err := time.Parse("2006-01-02", strings.TrimSpace(v)); err == nil {
+			return t.Format("2006-01-02"), nil
+		}
+	}
+	raw := cleanText(doc.Find(`[itemprop="datePublished"]`).First().Text())
+	if t, err := time.Parse("Jan 02, 2006", raw); err == nil {
+		return t.Format("2006-01-02"), nil
+	}
+	return "", fmt.Errorf("no published date found")
+}
+
+func addReviewDates(ctx context.Context, books []*book, reviewIDs []string) {
+	var wg sync.WaitGroup
+	for i, id := range reviewIDs {
+		if id == "" {
+			continue
+		}
+
+		reviewDateCache.RLock()
+		date, ok := reviewDateCache.dates[id]
+		reviewDateCache.RUnlock()
+		if ok {
+			books[i].ReviewPublishedOn = &date
+			continue
+		}
+
+		wg.Add(1)
+		go func(b *book, id string) {
+			defer wg.Done()
+			date, err := fetchReviewDate(ctx, id)
+			if err != nil {
+				log.Printf("error fetching review date for review %s, using date added: %v", id, err)
+				return
+			}
+			reviewDateCache.Lock()
+			reviewDateCache.dates[id] = date
+			reviewDateCache.Unlock()
+			b.ReviewPublishedOn = &date
+		}(books[i], id)
+	}
+	wg.Wait()
 }
 
 func fetchShelfBooks(w http.ResponseWriter, r *http.Request, shelf string) {
@@ -161,11 +297,11 @@ func fetchShelfBooks(w http.ResponseWriter, r *http.Request, shelf string) {
 
 	query := r.URL.Query()
 
-	perPage := 100
+	perPage := defaultMaxPerPage
 	if v := query.Get("per_page"); v != "" {
 		n, err := strconv.Atoi(v)
-		if err != nil || n <= 0 {
-			http.Error(w, "per_page must be a positive integer", http.StatusBadRequest)
+		if err != nil || n <= 0 || n > maxPerPage {
+			http.Error(w, fmt.Sprintf("per_page must be an integer between 1 and %d", maxPerPage), http.StatusBadRequest)
 			return
 		}
 		perPage = n
@@ -181,64 +317,61 @@ func fetchShelfBooks(w http.ResponseWriter, r *http.Request, shelf string) {
 		page = n
 	}
 
-	rssURL := fmt.Sprintf(
-		"https://www.goodreads.com/review/list_rss/%s?shelf=%s&per_page=%d&page=%d",
-		userId,
+	listURL := fmt.Sprintf(
+		"%s/review/list/%s?view=table&shelf=%s&per_page=%d&page=%d&sort=date_updated",
+		goodreadsBaseURL,
+		url.PathEscape(userId),
 		shelf,
 		perPage,
 		page,
 	)
 
-	resp, err := http.Get(rssURL)
+	fail := func(format string, args ...any) {
+		log.Printf("goodreads shelf %q (shelf=%s): "+format, append([]any{userId, shelf}, args...)...)
+		http.Error(w, "failed to fetch books", http.StatusInternalServerError)
+	}
+
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, listURL, nil)
 	if err != nil {
-		log.Printf("error fetching goodreads RSS for %q (shelf=%s): %v", userId, shelf, err)
-		http.Error(w, "failed to fetch books", http.StatusBadGateway)
+		fail("building request: %v", err)
+		return
+	}
+	req.Header.Set("Cookie", goodreadsCookie)
+
+	resp, err := goodreadsClient.Do(req)
+	if err != nil {
+		fail("fetching: %v", err)
 		return
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("unexpected goodreads status for %q (shelf=%s): %d", userId, shelf, resp.StatusCode)
-		http.Error(w, "failed to fetch books", resp.StatusCode)
+		fail("status %d, location %q", resp.StatusCode, resp.Header.Get("Location"))
 		return
 	}
 
-	var rss goodreadsRSS
-	if err := xml.NewDecoder(resp.Body).Decode(&rss); err != nil {
-		log.Printf("error decoding goodreads RSS for %q (shelf=%s): %v", userId, shelf, err)
-		http.Error(w, "failed to parse books", http.StatusBadGateway)
+	doc, err := goquery.NewDocumentFromReader(resp.Body)
+	if err != nil {
+		fail("parsing: %v", err)
 		return
 	}
 
-	books := make([]*book, 0, len(rss.Channel.Items))
-	for _, item := range rss.Channel.Items {
-		bookLink := extractBookURL(item.Description)
-		if bookLink == "" {
-			bookLink = item.Link
-		}
+	if doc.Find("table#books").Length() == 0 {
+		fail("no books table on page")
+		return
+	}
 
-		book := &book{
-			BookTitle:       item.Title,
-			BookAuthor:      item.AuthorName,
-			BookCoverSmall:  item.BookSmallImageURL,
-			BookCoverMedium: item.BookMediumImageURL,
-			BookCoverLarge:  item.BookLargeImageURL,
-			BookLink:        bookLink,
-			Isbn:            item.Isbn,
-			AverageRating:   item.AverageRating,
-		}
+	rows := doc.Find("table#books tr.bookalike.review")
+	books := make([]*book, 0, rows.Length())
+	reviewIDs := make([]string, 0, rows.Length())
+	rows.Each(func(_ int, row *goquery.Selection) {
+		books = append(books, parseBook(row, shelf))
+		id, _ := row.Attr("id")
+		reviewIDs = append(reviewIDs, strings.TrimPrefix(id, "review_"))
+	})
 
-		if shelf == "read" {
-			book.Rating = &item.UserRating
-		}
-
-		if shelf == "did-not-finish" || shelf == "read" {
-			text := strings.TrimSpace(item.UserReview)
-			book.ReviewText = &text
-			book.ReviewPublishedOn = &item.PubDate
-		}
-
-		books = append(books, book)
+	if shelf == "read" || shelf == "did-not-finish" {
+		addReviewDates(r.Context(), books, reviewIDs)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -254,13 +387,12 @@ func fetchShelfBooks(w http.ResponseWriter, r *http.Request, shelf string) {
 //	@Description	Returns a paginated list of read books, will include rating and review text if available.
 //	@Tags			shelf
 //	@Param			user_id		path	string	true	"goodreads user id"
-//	@Param			per_page	query	int		false	"number of books per page"
+//	@Param			per_page	query	int		false	"number of books per page (1-30, default 10)"
 //	@Param			page		query	int		false	"page number"
 //	@Produce		json
 //	@Success		200	{object}	shelfResponse
 //	@Failure		400	{string}	string	"invalid request"
-//	@Failure		404	{string}	string	"user not found"
-//	@Failure		502	{string}	string	"goodreads error"
+//	@Failure		500	{string}	string	"failed to fetch books"
 //	@Router			/{user_id}/read [get]
 func getReadHandler(w http.ResponseWriter, r *http.Request) {
 	fetchShelfBooks(w, r, "read")
@@ -273,13 +405,12 @@ func getReadHandler(w http.ResponseWriter, r *http.Request) {
 //	@Description	Returns a paginated list of books the user did not finish, will include review text if available
 //	@Tags			shelf
 //	@Param			user_id		path	string	true	"goodreads user id"
-//	@Param			per_page	query	int		false	"number of books per page"
+//	@Param			per_page	query	int		false	"number of books per page (1-30, default 10)"
 //	@Param			page		query	int		false	"page number"
 //	@Produce		json
 //	@Success		200	{object}	shelfResponse
 //	@Failure		400	{string}	string	"invalid request"
-//	@Failure		404	{string}	string	"user not found"
-//	@Failure		502	{string}	string	"goodreads error"
+//	@Failure		500	{string}	string	"failed to fetch books"
 //	@Router			/{user_id}/dnf [get]
 func getDNFHandler(w http.ResponseWriter, r *http.Request) {
 	fetchShelfBooks(w, r, "did-not-finish")
@@ -292,13 +423,12 @@ func getDNFHandler(w http.ResponseWriter, r *http.Request) {
 //	@Description	Returns a paginated list of books the user is currently reading
 //	@Tags			shelf
 //	@Param			user_id		path	string	true	"goodreads user id"
-//	@Param			per_page	query	int		false	"number of books per page"
+//	@Param			per_page	query	int		false	"number of books per page (1-30, default 10)"
 //	@Param			page		query	int		false	"page number"
 //	@Produce		json
 //	@Success		200	{object}	shelfResponse
 //	@Failure		400	{string}	string	"invalid request"
-//	@Failure		404	{string}	string	"user not found"
-//	@Failure		502	{string}	string	"goodreads error"
+//	@Failure		500	{string}	string	"failed to fetch books"
 //	@Router			/{user_id}/currently-reading [get]
 func getCurrentlyReadingHandler(w http.ResponseWriter, r *http.Request) {
 	fetchShelfBooks(w, r, "currently-reading")
@@ -311,13 +441,12 @@ func getCurrentlyReadingHandler(w http.ResponseWriter, r *http.Request) {
 //	@Description	Returns a paginated list of books the user wants to read
 //	@Tags			shelf
 //	@Param			user_id		path	string	true	"goodreads user id"
-//	@Param			per_page	query	int		false	"number of books per page"
+//	@Param			per_page	query	int		false	"number of books per page (1-30, default 10)"
 //	@Param			page		query	int		false	"page number"
 //	@Produce		json
 //	@Success		200	{object}	shelfResponse
 //	@Failure		400	{string}	string	"invalid request"
-//	@Failure		404	{string}	string	"user not found"
-//	@Failure		502	{string}	string	"goodreads error"
+//	@Failure		500	{string}	string	"failed to fetch books"
 //	@Router			/{user_id}/want-to-read [get]
 func getWantToReadHandler(w http.ResponseWriter, r *http.Request) {
 	fetchShelfBooks(w, r, "to-read")
@@ -326,6 +455,11 @@ func getWantToReadHandler(w http.ResponseWriter, r *http.Request) {
 func main() {
 	if err := godotenv.Load(); err != nil {
 		log.Printf("no .env file found: %v", err)
+	}
+
+	goodreadsCookie = os.Getenv("GOODREADS_COOKIE")
+	if goodreadsCookie == "" {
+		log.Printf("GOODREADS_COOKIE is not set, shelf requests will fail until it is")
 	}
 
 	r := mux.NewRouter()

@@ -50,11 +50,13 @@ The API returns JSON with a list of books and a count:
       "book_author": "Frank Herbert",
       "book_cover_large": "https://...",
       "book_cover_medium": "https://...",
+      "book_cover_small": "https://...",
       "book_link": "https://www.goodreads.com/book/show/...",
       "avg_rating": 4.27,
       "rating": 5,
       "review_text": "...",
-      "review_published_on": "2024-01-15"
+      "review_published_on": "2024-01-15",
+      "isbn": "..."
     }
   ]
 }
@@ -70,6 +72,7 @@ The API returns JSON with a list of books and a count:
 | Read              | `GET /{user_id}/read`              |
 | Currently Reading | `GET /{user_id}/currently-reading` |
 | Want to Read      | `GET /{user_id}/want-to-read`      |
+| Did not finish    | `GET /{user_id}/dnf`               |
 
 ## Pagination
 
@@ -79,4 +82,4 @@ All endpoints accept an optional `per_page` or `page` query parameters to pagina
 curl 'https://api.piratereads.com/140474195/read?per_page=5&page=2'
 ```
 
-If omitted, default values are `per_page=100` and `page=1`.
+If omitted, default values are `per_page=10` and `page=1`. `per_page` can be at most `30`.

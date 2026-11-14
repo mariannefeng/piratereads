@@ -9,6 +9,12 @@ import { Tab, Tabs } from "fumadocs-ui/components/tabs";
 
 Docker image is at [ghcr.io/mariannefeng/piratereads](https://github.com/mariannefeng/piratereads/pkgs/container/piratereads).
 
+## Goodreads session
+
+Goodreads shelf pages require a logged-in session. Set `GOODREADS_COOKIE` to the `Cookie` header from a logged-in browser request to goodreads.com (DevTools → Network → any goodreads.com request → Request Headers → Cookie).
+
+When the session expires, requests return `500` and the server logs a `302` redirect to `/user/sign_in`; update the environment variable and restart the container.
+
 ## Running the container
 
 <Tabs items={["Docker", "Docker Compose"]}>
@@ -23,6 +29,7 @@ docker run -d \
   --name piratereads \
   --restart unless-stopped \
   -p 8080:8080 \
+  -e GOODREADS_COOKIE='<cookie header>' \
   ghcr.io/mariannefeng/piratereads:latest
 ```
 
@@ -39,6 +46,8 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"
+    env_file:
+      - .env # contains GOODREADS_COOKIE=...
 ```
 
 Then run:
