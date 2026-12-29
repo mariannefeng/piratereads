@@ -31,8 +31,6 @@ const (
 	reviewFetchTimeout = 10 * time.Second
 )
 
-var goodreadsCookie string
-
 var goodreadsClient = &http.Client{
 	Timeout: 15 * time.Second,
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -222,13 +220,7 @@ func fetchReviewDate(ctx context.Context, reviewID string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, reviewFetchTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, goodreadsBaseURL+"/review/show/"+url.PathEscape(reviewID), nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Cookie", goodreadsCookie)
-
-	resp, err := goodreadsClient.Do(req)
+	resp, err := goodreadsGet(ctx, goodreadsBaseURL+"/review/show/"+url.PathEscape(reviewID))
 	if err != nil {
 		return "", err
 	}
@@ -331,20 +323,21 @@ func fetchShelfBooks(w http.ResponseWriter, r *http.Request, shelf string) {
 		http.Error(w, "failed to fetch books", http.StatusInternalServerError)
 	}
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, listURL, nil)
-	if err != nil {
-		fail("building request: %v", err)
-		return
-	}
-	req.Header.Set("Cookie", goodreadsCookie)
-
-	resp, err := goodreadsClient.Do(req)
+	resp, err := goodreadsGet(r.Context(), listURL)
 	if err != nil {
 		fail("fetching: %v", err)
 		return
 	}
 	defer resp.Body.Close()
 
+	if isWAFChallenge(resp) {
+		fail("still challenged by AWS WAF after refreshing the token (status %d)", resp.StatusCode)
+		return
+	}
+	if loc := resp.Header.Get("Location"); strings.Contains(loc, "/user/sign_in") {
+		fail("redirected to sign in, GOODREADS_COOKIE session has expired")
+		return
+	}
 	if resp.StatusCode != http.StatusOK {
 		fail("status %d, location %q", resp.StatusCode, resp.Header.Get("Location"))
 		return
@@ -457,10 +450,12 @@ func main() {
 		log.Printf("no .env file found: %v", err)
 	}
 
-	goodreadsCookie = os.Getenv("GOODREADS_COOKIE")
+	goodreadsCookie := os.Getenv("GOODREADS_COOKIE")
 	if goodreadsCookie == "" {
 		log.Printf("GOODREADS_COOKIE is not set, shelf requests will fail until it is")
 	}
+	session = newGoodreadsSession(goodreadsCookie)
+	go session.run(context.Background())
 
 	r := mux.NewRouter()
 

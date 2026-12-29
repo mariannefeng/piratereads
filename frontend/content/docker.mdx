@@ -13,7 +13,9 @@ Docker image is at [ghcr.io/mariannefeng/piratereads](https://github.com/mariann
 
 Goodreads shelf pages require a logged-in session. Set `GOODREADS_COOKIE` to the `Cookie` header from a logged-in browser request to goodreads.com (DevTools → Network → any goodreads.com request → Request Headers → Cookie).
 
-When the session expires, requests return `500` and the server logs a `302` redirect to `/user/sign_in`; update the environment variable and restart the container.
+When the session expires, requests return `500` and the server logs `redirected to sign in`; update the environment variable and restart the container.
+
+Goodreads also sits behind an AWS WAF bot challenge whose `aws-waf-token` cookie only lasts a few minutes. You don't need to keep that one fresh yourself: the image bundles headless Chromium, which solves the challenge at startup and every few minutes after, so only the long-lived login cookies in `GOODREADS_COOKIE` matter.
 
 ## Running the container
 
