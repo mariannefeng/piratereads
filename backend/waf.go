@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -271,14 +272,28 @@ func goodreadsGet(ctx context.Context, rawURL string) (*http.Response, error) {
 	return doGoodreadsGet(ctx, rawURL, cookie, ua)
 }
 
+// doGoodreadsGet sends one request, retrying once if goodreadsClient times out.
+// Goodreads is sometimes very slow on a page it hasn't served recently, and the
+// abandoned first attempt usually leaves it fast for the second.
 func doGoodreadsGet(ctx context.Context, rawURL, cookie, ua string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
+	for attempt := 1; ; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Cookie", cookie)
+		if ua != "" {
+			req.Header.Set("User-Agent", ua)
+		}
+		resp, err := goodreadsClient.Do(req)
+
+		// Only retry the client's own timeout. If the caller's ctx is done (its
+		// deadline passed or the API client went away), give up.
+		var netErr net.Error
+		if attempt == 1 && errors.As(err, &netErr) && netErr.Timeout() && ctx.Err() == nil {
+			log.Printf("goodreads: timed out after %s on %s, retrying once", goodreadsClient.Timeout, rawURL)
+			continue
+		}
+		return resp, err
 	}
-	req.Header.Set("Cookie", cookie)
-	if ua != "" {
-		req.Header.Set("User-Agent", ua)
-	}
-	return goodreadsClient.Do(req)
 }
